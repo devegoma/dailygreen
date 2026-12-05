@@ -35,7 +35,7 @@
 		"@tanstack/react-query": "^5.108.4",
 		"@tanstack/react-router": "^1.170.46",
 		"@tanstack/react-start": "^1.169.7",
-		"better-auth": "1.7.28",
+		"better-auth": "1.7.29",
 		"drizzle-orm": "^0.45.4",
 		"postgres": "^3.4.9",
 		"react": "^19.3.1",
