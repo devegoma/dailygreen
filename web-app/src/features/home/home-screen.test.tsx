@@ -5,6 +5,15 @@ import type { PropsWithChildren } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { homeQueryKey } from "./home.query";
 
+const TEST_GOOGLE_CLIENT_ID = vi.hoisted(() => {
+	// LoginPanel reads VITE_GOOGLE_CLIENT_ID once at module load. Pin it before
+	// the imports below so a developer's .env or shell cannot change which
+	// login path these tests exercise.
+	const clientId = "test-google-client-id";
+	vi.stubEnv("VITE_GOOGLE_CLIENT_ID", clientId);
+	return clientId;
+});
+
 const authMocks = vi.hoisted(() => ({
 	oneTap: vi.fn(),
 	refetchSession: vi.fn(),
@@ -27,7 +36,7 @@ let sessionState: ReturnType<typeof makeSessionState>;
 beforeEach(() => {
 	sessionState = makeSessionState();
 	authMocks.useSession.mockImplementation(() => sessionState);
-	// Local VITE_GOOGLE_CLIENT_ID may enable the login effect during logout.
+	// The pinned Client ID starts One Tap whenever LoginPanel is shown.
 	// Match the Promise contract even when no One Tap callback is needed.
 	authMocks.oneTap.mockResolvedValue(undefined);
 	authMocks.refetchSession.mockResolvedValue(undefined);
@@ -63,7 +72,18 @@ describe("HomeScreen", () => {
 		expect(
 			screen.queryByText(/動作確認用|DB サーバー/),
 		).not.toBeInTheDocument();
+		expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 		expect(fetchMock).not.toHaveBeenCalled();
+		expect(authMocks.oneTap).toHaveBeenCalledTimes(1);
+	});
+
+	it("Client ID未設定ではOne Tapを初期化せず一般的なログインエラーを表示する", () => {
+		render(<LoginPanel googleClientId="" onSessionRefresh={vi.fn()} />);
+
+		expect(screen.getByRole("alert")).toHaveTextContent(
+			"ログインに失敗しました。もう一度お試しください。",
+		);
+		expect(authMocks.oneTap).not.toHaveBeenCalled();
 	});
 
 	it("session取得失敗時は内部情報を出さず一般的なログインエラーを表示する", () => {
@@ -85,7 +105,7 @@ describe("HomeScreen", () => {
 		});
 		render(
 			<LoginPanel
-				googleClientId="test-client-id"
+				googleClientId={TEST_GOOGLE_CLIENT_ID}
 				onSessionRefresh={onSessionRefresh}
 			/>,
 		);
@@ -249,6 +269,7 @@ describe("HomeScreen", () => {
 			await screen.findByRole("heading", { name: /毎日の積み上げを/ }),
 		).toBeInTheDocument();
 		expect(authMocks.refetchSession).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(authMocks.oneTap).toHaveBeenCalledTimes(1));
 		await vi.waitFor(() =>
 			expect(queryClient.getQueryData(homeQueryKey)).toBeUndefined(),
 		);
@@ -310,6 +331,7 @@ describe("HomeScreen", () => {
 			await screen.findByRole("heading", { name: /毎日の積み上げを/ }),
 		).toBeInTheDocument();
 		expect(authMocks.refetchSession).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(authMocks.oneTap).toHaveBeenCalledTimes(1));
 		await vi.waitFor(() =>
 			expect(queryClient.getQueryData(homeQueryKey)).toBeUndefined(),
 		);
