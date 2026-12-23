@@ -451,7 +451,7 @@ OS のセキュリティ更新を手作業なしで入れ、更新で再起動�
 
 - 自動で入れるのは Ubuntu のセキュリティ更新だけです（`unattended-upgrades` の Ubuntu 標準の対象）。通常の更新（`-updates`）は手動で `sudo apt upgrade` します。
 - Docker の公式リポジトリ（`docker-ce`、`containerd.io` など）は自動更新の対象にしません。Docker の更新ではデーモンが再起動して全コンテナが一度止まるため、後述の「Docker の手動更新」で更新し、その場で動作確認します。
-- 更新で再起動が必要になった場合は、サーバーの時刻で 04:00 に自動で再起動します。再起動中の数分間はサイトに接続できません。
+- 更新は毎日 02:00（JST）に取り込み、再起動が必要になった場合は 04:00 に自動で再起動します。再起動中の数分間はサイトに接続できません。
 - 再起動後は `docker.service` と `containerd.service` が自動で起動し、`compose.server.yml` の `restart: unless-stopped` により `migrate` 以外の全コンテナが戻ります。`migrate` は再起動時には実行されず、デプロイ時だけ実行されます。
 
 ### タイムゾーンの確認
@@ -486,6 +486,30 @@ Unattended-Upgrade::Automatic-Reboot-Time "04:00";
 EOF
 ```
 
+更新の取り込みは既定では毎日 06:00〜07:00 に動くため、02:00 に取り込み、必要ならその夜の 04:00 に再起動されるよう timer の時刻を変えます。`apt-daily.timer` がパッケージ一覧を更新し、`apt-daily-upgrade.timer` が更新を取り込むので、一覧の更新を 01:30 に、取り込みを 02:00 にします。パッケージが管理する timer ファイルは編集せず、systemd の drop-in で上書きします。時刻にはタイムゾーンを明記し、サーバーのタイムゾーン設定に左右されないようにします（自動再起動の 04:00 はサーバーのローカル時刻なので、前述のタイムゾーン確認も必要です）。
+
+```bash
+sudo mkdir -p /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
+sudo tee /etc/systemd/system/apt-daily.timer.d/dailygreen.conf > /dev/null <<'EOF'
+# dailygreen: パッケージ一覧を毎日 01:30〜01:40（JST）に更新する。
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 01:30 Asia/Tokyo
+RandomizedDelaySec=10m
+EOF
+sudo tee /etc/systemd/system/apt-daily-upgrade.timer.d/dailygreen.conf > /dev/null <<'EOF'
+# dailygreen: 更新を毎日 02:00（JST）に取り込み、再起動が必要なら 04:00 に再起動する。
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 02:00 Asia/Tokyo
+RandomizedDelaySec=0
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart apt-daily.timer apt-daily-upgrade.timer
+```
+
+空の `OnCalendar=` は既定の時刻を消すための行です。消さないと既定の時刻と両方で動きます。サーバーの電源が切れていて 02:00 を過ぎた場合は、次の起動後に取り込みが実行されます。
+
 設定値を確認します。
 
 ```bash
@@ -496,9 +520,9 @@ systemctl list-timers apt-daily.timer apt-daily-upgrade.timer
 
 - `apt-config dump` で `Update-Package-Lists "1"`、`Unattended-Upgrade "1"`、`Automatic-Reboot "true"`、`Automatic-Reboot-Time "04:00"` が表示されること
 - `--dry-run` の `Allowed origins are:` が Ubuntu の `<codename>`、`<codename>-security` と ESM だけで、Docker のリポジトリが `Marking not allowed ... o=Docker` と表示されること
-- 2つの timer が次回の実行予定を持っていること
+- `list-timers` の `NEXT` が、`apt-daily.timer` は 01:30〜01:40、`apt-daily-upgrade.timer` は 02:00（どちらも JST）になっていること
 
-自動更新は `apt-daily-upgrade.timer`（既定で毎日 06:00 から最大60分の間）に実行されます。その実行で `/var/run/reboot-required` が見つかると、次の 04:00 に再起動が予約されます。そのため、更新から再起動まで最大でほぼ1日空きます。予約された再起動は `/run/systemd/shutdown/scheduled` に記録され、実行の記録はログで確認できます。
+02:00 の取り込みで `/var/run/reboot-required` が見つかると、同じ夜の 04:00 に再起動が予約されます。予約された再起動は `/run/systemd/shutdown/scheduled` に記録され、実行の記録はログで確認できます。
 
 ```bash
 ls /var/run/reboot-required
