@@ -445,6 +445,116 @@ docker compose -f compose.server.yml --env-file web-app/.env exec db \
   sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
+## 11. OS の自動更新・自動再起動と、再起動後の自動起動
+
+OS のセキュリティ更新を手作業なしで入れ、更新で再起動が必要になってもサービスが自動で戻るようにします。方針は次のとおりです。
+
+- 自動で入れるのは Ubuntu のセキュリティ更新だけです（`unattended-upgrades` の Ubuntu 標準の対象）。通常の更新（`-updates`）は手動で `sudo apt upgrade` します。
+- Docker の公式リポジトリ（`docker-ce`、`containerd.io` など）は自動更新の対象にしません。Docker の更新ではデーモンが再起動して全コンテナが一度止まるため、後述の「Docker の手動更新」で更新し、その場で動作確認します。
+- 更新で再起動が必要になった場合は、サーバーの時刻で 04:00 に自動で再起動します。再起動中の数分間はサイトに接続できません。
+- 再起動後は `docker.service` と `containerd.service` が自動で起動し、`compose.server.yml` の `restart: unless-stopped` により `migrate` 以外の全コンテナが戻ります。`migrate` は再起動時には実行されず、デプロイ時だけ実行されます。
+
+### タイムゾーンの確認
+
+`Automatic-Reboot-Time` はサーバーのローカル時刻で解釈されます。`Time zone` が `Asia/Tokyo` でなければ変更します。
+
+```bash
+timedatectl
+sudo timedatectl set-timezone Asia/Tokyo
+```
+
+### 自動更新と自動再起動の設定
+
+`unattended-upgrades` をインストールし、毎日のパッケージ一覧の更新と自動更新を有効にします。
+
+```bash
+sudo apt install -y unattended-upgrades
+sudo tee /etc/apt/apt.conf.d/20auto-upgrades > /dev/null <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+```
+
+自動再起動の設定は、パッケージが管理する `/etc/apt/apt.conf.d/50unattended-upgrades` を編集せず、後から読み込まれる別ファイルに書きます。
+
+```bash
+sudo tee /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades > /dev/null <<'EOF'
+// dailygreen: 自動更新で再起動が必要になったら、ログイン中のユーザーがいても 04:00 に再起動する。
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+EOF
+```
+
+設定値を確認します。
+
+```bash
+apt-config dump | grep -E '^(APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::(Automatic-Reboot|Allowed-Origins))'
+sudo unattended-upgrade --dry-run --debug 2>&1 | grep -E 'Allowed origins|o=Docker'
+systemctl list-timers apt-daily.timer apt-daily-upgrade.timer
+```
+
+- `apt-config dump` で `Update-Package-Lists "1"`、`Unattended-Upgrade "1"`、`Automatic-Reboot "true"`、`Automatic-Reboot-Time "04:00"` が表示されること
+- `--dry-run` の `Allowed origins are:` が Ubuntu の `<codename>`、`<codename>-security` と ESM だけで、Docker のリポジトリが `Marking not allowed ... o=Docker` と表示されること
+- 2つの timer が次回の実行予定を持っていること
+
+自動更新は `apt-daily-upgrade.timer`（既定で毎日 06:00 から最大60分の間）に実行されます。その実行で `/var/run/reboot-required` が見つかると、次の 04:00 に再起動が予約されます。そのため、更新から再起動まで最大でほぼ1日空きます。予約された再起動は `/run/systemd/shutdown/scheduled` に記録され、実行の記録はログで確認できます。
+
+```bash
+ls /var/run/reboot-required
+cat /run/systemd/shutdown/scheduled
+sudo grep -E 'Found /var/run/reboot-required|Packages that will be upgraded' /var/log/unattended-upgrades/unattended-upgrades.log
+```
+
+### Docker の自動起動の確認
+
+どちらも `enabled` と表示されることを確認します。`disabled` の場合は有効にします。
+
+```bash
+systemctl is-enabled docker containerd
+sudo systemctl enable docker containerd
+```
+
+各コンテナの restart ポリシーを確認します。`migrate` だけが `no`、ほかはすべて `unless-stopped` になっていれば、再起動後に Docker がコンテナを戻します。restart ポリシーを変えたコミットをデプロイすると、`up -d` で対象のコンテナが作り直されます（DB のデータは volume に残ります）。
+
+```bash
+cd ~/dailygreen
+docker inspect --format '{{.Name}} {{.HostConfig.RestartPolicy.Name}}' \
+  $(docker compose -f compose.server.yml --env-file web-app/.env ps -aq)
+```
+
+`unless-stopped` のコンテナを `docker compose stop` などで手動停止すると、サーバーを再起動しても止まったままです。戻すときは `docker compose -f compose.server.yml --env-file web-app/.env up -d` を実行します。
+
+### 再起動後の確認
+
+設定後に一度手動で再起動し、ログインや手作業なしでサービスが戻ることを確認します。
+
+```bash
+sudo reboot
+```
+
+再接続後に実行します。
+
+```bash
+cd ~/dailygreen
+docker compose -f compose.server.yml --env-file web-app/.env ps -a
+curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/health/ready
+```
+
+`migrate` 以外の全サービスが稼働し、`db` が `healthy` で、`/health/ready` が `200` を返すことを確認します。再起動時は Compose の `depends_on` の順序が効かないため、`web` が `db` より先に起動して少しの間 `/health/ready` が `503` を返すことがあります。DB の起動後は `web` が自力で回復するので、1分ほど待ってから確認してください。ブラウザで `https://<DOMAIN>/` が表示されることも確認します。
+
+### Docker の手動更新
+
+Docker は自動更新しないため、定期的に手動で更新します。更新中はデーモンの再起動で全コンテナが一度止まり、restart ポリシーで戻ります。
+
+```bash
+sudo apt update
+sudo apt install --only-upgrade -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+cd ~/dailygreen
+docker compose -f compose.server.yml --env-file web-app/.env ps -a
+curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/health/ready
+```
+
 ## アプリの更新
 
 初回セットアップ後は、サーバー上で次を実行します。GitHub CLI (`gh`) のインストールと、このリポジトリのActions実行結果を読み取れる認証 (`gh auth login`) が必要です。`flock` はUbuntuの `util-linux` に含まれます。
