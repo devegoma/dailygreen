@@ -17,7 +17,7 @@
 ## OSの自動更新と再起動
 
 - サーバーのOSは `unattended-upgrades` で Ubuntu のセキュリティ更新だけを自動で入れる。通常の更新と Docker の公式リポジトリのパッケージは手動で更新する
-- 更新は毎日 02:00（JST）に取り込み、再起動が必要になった場合は同じ夜の 04:00（JST）に自動で再起動する。再起動中の数分間はサービスが停止する
+- 更新は毎日 03:00（JST）に取り込み、再起動が必要になった場合は同じ夜の 04:00（JST）に自動で再起動する。再起動中の数分間はサービスが停止する
 - 再起動後は Docker の自動起動と `compose.server.yml` の `restart: unless-stopped` で、`migrate` 以外の全コンテナが戻る。起動順は保証されないため、`web` はDBより先に起動しても、DBの起動後に `/health/ready` が200へ戻ることをserver smoke testで確認する
 - 自動再起動の予約と実行は `/var/log/unattended-upgrades/unattended-upgrades.log` で確認でき、外形監視のアラートと突き合わせるときに使う
 - 設定と確認の手順は [サーバー初回セットアップ手順](./infrastructure/first-time-server-setup.md) の「11. OS の自動更新・自動再起動と、再起動後の自動起動」に従う
