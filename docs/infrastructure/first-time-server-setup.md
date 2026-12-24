@@ -445,6 +445,225 @@ docker compose -f compose.server.yml --env-file web-app/.env exec db \
   sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
+## 11. OS の自動更新・自動再起動と、再起動後の自動起動
+
+OS のセキュリティ更新を手作業なしで入れ、更新で再起動が必要になってもサービスが自動で戻るようにします。方針は次のとおりです。
+
+- 自動で入れるのは Ubuntu のセキュリティ更新だけです（`unattended-upgrades` の Ubuntu 標準の対象）。通常の更新（`-updates`）は手動で `sudo apt upgrade` します。
+- Docker の公式リポジトリ（`docker-ce`、`containerd.io` など）は自動更新の対象にしません。Docker の更新ではデーモンが再起動して全コンテナが一度止まるため、後述の「Docker の手動更新」で更新し、その場で動作確認します。
+- 更新は毎日 03:00（JST）に取り込み、再起動が必要になった場合は 04:00 に自動で再起動します。再起動中の数分間はサイトに接続できません。
+- 再起動後は `docker.service` と `containerd.service` が自動で起動し、`compose.server.yml` の `restart: unless-stopped` により `migrate` 以外の全コンテナが戻ります。`migrate` は再起動時には実行されず、デプロイ時だけ実行されます。
+
+### 変更前の設定のバックアップ
+
+この章の設定を入れる前に、変更するファイル・timer の時刻・タイムゾーンを控えます。切り戻すときはこの控えに戻します。Ubuntu Server では `unattended-upgrades` と `20auto-upgrades` が最初から入っていることが多いため、切り戻しでファイルを消すだけでは元の状態に戻りません。バックアップは初回の設定前に一度だけ取ります（設定後に取ると、この章の設定が控えに入ります）。
+
+```bash
+backup_dir="/var/backups/dailygreen-auto-upgrades/$(date +%Y%m%d-%H%M%S)"
+sudo mkdir -p "$backup_dir"
+for path in \
+  /etc/apt/apt.conf.d/20auto-upgrades \
+  /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades \
+  /etc/systemd/system/apt-daily.timer.d \
+  /etc/systemd/system/apt-daily-upgrade.timer.d; do
+  if [ -e "$path" ]; then sudo cp -a --parents "$path" "$backup_dir"; fi
+done
+timedatectl show --property=Timezone --value | sudo tee "$backup_dir/timezone" > /dev/null
+dpkg-query -W -f='${db:Status-Status}\n' unattended-upgrades 2>/dev/null | sudo tee "$backup_dir/unattended-upgrades-status" > /dev/null
+systemctl show --property=TimersCalendar --property=RandomizedDelayUSec apt-daily.timer apt-daily-upgrade.timer \
+  | sed 's/ ; next_elapse=[^}]*//' | sudo tee "$backup_dir/timers.txt" > /dev/null
+sudo find "$backup_dir" -mindepth 1 | sort
+echo "$backup_dir"
+```
+
+最後に表示されたディレクトリ名は、切り戻しで使うので控えておきます。`find` の結果には、変更前から存在したファイルだけが `etc/...` として並びます。
+
+### タイムゾーンの確認
+
+`Automatic-Reboot-Time` はサーバーのローカル時刻で解釈されます。`Time zone` が `Asia/Tokyo` でなければ変更します。
+
+```bash
+timedatectl
+sudo timedatectl set-timezone Asia/Tokyo
+```
+
+### 自動更新と自動再起動の設定
+
+`unattended-upgrades` をインストールし、毎日のパッケージ一覧の更新と自動更新を有効にします。
+
+```bash
+sudo apt install -y unattended-upgrades
+sudo tee /etc/apt/apt.conf.d/20auto-upgrades > /dev/null <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+```
+
+自動再起動の設定は、パッケージが管理する `/etc/apt/apt.conf.d/50unattended-upgrades` を編集せず、後から読み込まれる別ファイルに書きます。
+
+```bash
+sudo tee /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades > /dev/null <<'EOF'
+// dailygreen: 自動更新で再起動が必要になったら、ログイン中のユーザーがいても 04:00 に再起動する。
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+EOF
+```
+
+更新の取り込みは既定では毎日 06:00〜07:00 に動くため、03:00 に取り込み、必要ならその夜の 04:00 に再起動されるよう timer の時刻を変えます。`apt-daily.timer` がパッケージ一覧を更新し、`apt-daily-upgrade.timer` が更新を取り込むので、一覧の更新を 02:30 に、取り込みを 03:00 にします。パッケージが管理する timer ファイルは編集せず、systemd の drop-in で上書きします。時刻にはタイムゾーンを明記し、サーバーのタイムゾーン設定に左右されないようにします（自動再起動の 04:00 はサーバーのローカル時刻なので、前述のタイムゾーン確認も必要です）。
+
+```bash
+sudo mkdir -p /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d
+sudo tee /etc/systemd/system/apt-daily.timer.d/dailygreen.conf > /dev/null <<'EOF'
+# dailygreen: パッケージ一覧を毎日 02:30〜02:40（JST）に更新する。
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 02:30 Asia/Tokyo
+RandomizedDelaySec=10m
+EOF
+sudo tee /etc/systemd/system/apt-daily-upgrade.timer.d/dailygreen.conf > /dev/null <<'EOF'
+# dailygreen: 更新を毎日 03:00（JST）に取り込み、再起動が必要なら 04:00 に再起動する。
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 03:00 Asia/Tokyo
+RandomizedDelaySec=0
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart apt-daily.timer apt-daily-upgrade.timer
+```
+
+空の `OnCalendar=` は既定の時刻を消すための行です。消さないと既定の時刻と両方で動きます。サーバーの電源が切れていて 03:00 を過ぎた場合は、次の起動後に取り込みが実行されます。
+
+設定値を確認します。
+
+```bash
+apt-config dump | grep -E '^(APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::(Automatic-Reboot|Allowed-Origins))'
+sudo unattended-upgrade --dry-run --debug 2>&1 | grep -E 'Allowed origins|o=Docker'
+systemctl list-timers apt-daily.timer apt-daily-upgrade.timer
+```
+
+- `apt-config dump` で `Update-Package-Lists "1"`、`Unattended-Upgrade "1"`、`Automatic-Reboot "true"`、`Automatic-Reboot-Time "04:00"` が表示されること
+- `--dry-run` の `Allowed origins are:` が Ubuntu の `<codename>`、`<codename>-security` と ESM だけで、Docker のリポジトリが `Marking not allowed ... o=Docker` と表示されること
+- `list-timers` の `NEXT` が、`apt-daily.timer` は 02:30〜02:40、`apt-daily-upgrade.timer` は 03:00（どちらも JST）になっていること
+
+03:00 の取り込みで `/var/run/reboot-required` が見つかると、同じ夜の 04:00 に再起動が予約されます。予約された再起動は `/run/systemd/shutdown/scheduled` に記録され、実行の記録はログで確認できます。
+
+```bash
+ls /var/run/reboot-required
+cat /run/systemd/shutdown/scheduled
+sudo grep -E 'Found /var/run/reboot-required|Packages that will be upgraded' /var/log/unattended-upgrades/unattended-upgrades.log
+```
+
+### Docker の自動起動の確認
+
+どちらも `enabled` と表示されることを確認します。`disabled` の場合は有効にします。
+
+```bash
+systemctl is-enabled docker containerd
+sudo systemctl enable docker containerd
+```
+
+各コンテナの restart ポリシーを確認します。`migrate` だけが `no`、ほかはすべて `unless-stopped` になっていれば、再起動後に Docker がコンテナを戻します。restart ポリシーを変えたコミットをデプロイすると、`up -d` で対象のコンテナが作り直されます（DB のデータは volume に残ります）。
+
+```bash
+cd ~/dailygreen
+docker inspect --format '{{.Name}} {{.HostConfig.RestartPolicy.Name}}' \
+  $(docker compose -f compose.server.yml --env-file web-app/.env ps -aq)
+```
+
+`unless-stopped` のコンテナを `docker compose stop` などで手動停止すると、サーバーを再起動しても止まったままです。戻すときは `docker compose -f compose.server.yml --env-file web-app/.env up -d` を実行します。
+
+### 再起動後の確認
+
+設定後に一度手動で再起動し、ログインや手作業なしでサービスが戻ることを確認します。
+
+```bash
+sudo reboot
+```
+
+再接続後に実行します。
+
+```bash
+cd ~/dailygreen
+docker compose -f compose.server.yml --env-file web-app/.env ps -a
+curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/health/ready
+```
+
+`migrate` 以外の全サービスが稼働し、`db` が `healthy` で、`/health/ready` が `200` を返すことを確認します。再起動時は Compose の `depends_on` の順序が効かないため、`web` が `db` より先に起動して少しの間 `/health/ready` が `503` を返すことがあります。DB の起動後は `web` が自力で回復するので、1分ほど待ってから確認してください。ブラウザで `https://<DOMAIN>/` が表示されることも確認します。
+
+### Docker の手動更新
+
+Docker は自動更新しないため、定期的に手動で更新します。更新中はデーモンの再起動で全コンテナが一度止まり、restart ポリシーで戻ります。
+
+```bash
+sudo apt update
+sudo apt install --only-upgrade -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+cd ~/dailygreen
+docker compose -f compose.server.yml --env-file web-app/.env ps -a
+curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/health/ready
+```
+
+### 自動更新設定の切り戻し
+
+この章の自動更新・自動再起動の設定を外し、「変更前の設定のバックアップ」で控えた状態に戻します。`compose.server.yml` の restart ポリシーはリポジトリの変更なので、戻す場合はそのコミットを revert してデプロイします。
+
+まず、控えのディレクトリを指定し、更新が実行中でないことを確認します。2つとも `inactive` になるまで待ってから次へ進みます。
+
+```bash
+backup_dir=/var/backups/dailygreen-auto-upgrades/<バックアップ時に表示されたディレクトリ名>
+sudo find "$backup_dir" -mindepth 1 | sort
+systemctl is-active apt-daily.service apt-daily-upgrade.service
+```
+
+この章で置いたファイルを消し、変更前から存在したファイルを控えから戻します。変更前になかったファイルは消えたままになります。
+
+```bash
+sudo rm -f \
+  /etc/apt/apt.conf.d/20auto-upgrades \
+  /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades \
+  /etc/systemd/system/apt-daily.timer.d/dailygreen.conf \
+  /etc/systemd/system/apt-daily-upgrade.timer.d/dailygreen.conf
+if [ -d "$backup_dir/etc" ]; then sudo cp -a "$backup_dir/etc/." /etc/; fi
+for dir in /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d; do
+  if [ -d "$dir" ]; then sudo rmdir --ignore-fail-on-non-empty "$dir"; fi
+done
+sudo systemctl daemon-reload
+sudo systemctl restart apt-daily.timer apt-daily-upgrade.timer
+```
+
+設定を外しても、すでに予約された再起動は残ります。予約があれば取り消します。`/var/run/reboot-required` がある場合は再起動が必要な更新が入っているので、都合のよい時間に手動で再起動します。
+
+```bash
+cat /run/systemd/shutdown/scheduled
+sudo shutdown -c
+test ! -e /run/systemd/shutdown/scheduled && echo "再起動の予約はありません"
+ls /var/run/reboot-required
+```
+
+タイムゾーンを変えていた場合は元に戻します。`unattended-upgrades` が変更前に入っていなかった場合（`unattended-upgrades-status` が `installed` でない場合）は、必要に応じて削除します。
+
+```bash
+cat "$backup_dir/timezone" "$backup_dir/unattended-upgrades-status"
+sudo timedatectl set-timezone "$(cat "$backup_dir/timezone")"
+sudo apt remove unattended-upgrades
+```
+
+切り戻せたことを確認します。
+
+```bash
+systemctl show --property=TimersCalendar --property=RandomizedDelayUSec apt-daily.timer apt-daily-upgrade.timer \
+  | sed 's/ ; next_elapse=[^}]*//' | diff "$backup_dir/timers.txt" - && echo "timer は変更前と同じです"
+systemctl cat apt-daily.timer apt-daily-upgrade.timer | grep -n dailygreen || echo "dailygreen の timer 設定は残っていません"
+apt-config dump | grep -E '^(APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::Automatic-Reboot)'
+test ! -e /run/systemd/shutdown/scheduled && echo "再起動の予約はありません"
+timedatectl
+```
+
+- `diff` の結果が空で、timer の時刻が変更前と同じであること
+- `systemctl cat` に `dailygreen` の行が出ないこと
+- `apt-config dump` の値が変更前と同じで、`Automatic-Reboot "true"` が出ないこと（変更前に設定していた場合を除く）
+- 再起動の予約がなく、タイムゾーンが変更前と同じであること
+
 ## アプリの更新
 
 初回セットアップ後は、サーバー上で次を実行します。GitHub CLI (`gh`) のインストールと、このリポジトリのActions実行結果を読み取れる認証 (`gh auth login`) が必要です。`flock` はUbuntuの `util-linux` に含まれます。

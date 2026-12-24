@@ -30,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-log "server Composeにhost port publishがないことを確認します"
+log "server Composeにhost port publishがなく、常駐serviceにrestart policyがあることを確認します"
 "${compose[@]}" config --format json | node -e '
   let input = "";
   process.stdin.setEncoding("utf8");
@@ -42,6 +42,17 @@ log "server Composeにhost port publishがないことを確認します"
       .map(([name]) => name);
     if (published.length > 0) {
       console.error(`host portをpublishしているservice: ${published.join(", ")}`);
+      process.exit(1);
+    }
+    // サーバー再起動後にDockerがcontainerを戻せるよう、常駐serviceにはrestart policyが必要。
+    // migrateは一度だけ実行するjobなので再起動しない。
+    const wrongRestart = Object.entries(services)
+      .filter(([name, service]) =>
+        name === "migrate" ? service.restart !== "no" : service.restart !== "unless-stopped",
+      )
+      .map(([name, service]) => `${name}=${service.restart ?? "(未設定)"}`);
+    if (wrongRestart.length > 0) {
+      console.error(`restart policyが想定と異なるservice: ${wrongRestart.join(", ")}`);
       process.exit(1);
     }
   });
@@ -94,6 +105,43 @@ done
 if [[ "$scheduler_ok" -ne 1 ]]; then
   "${compose[@]}" logs --since 2m notification-scheduler web >&2 || true
   fail "schedulerからwebへのdispatch成功を確認できません"
+fi
+
+# サーバー再起動時はDockerがrestart policyでcontainerを戻すため、Composeのdepends_onによる
+# 起動順は効かない。DBより先にwebが起動しても、DBの起動後に自力でreadyへ戻ることを確認する。
+health_status() {
+  "${compose[@]}" exec -T web node -e \
+    "fetch('http://localhost:3000/health/' + process.argv[1]).then((response) => console.log(response.status)).catch(() => console.log('error'))" \
+    "$1" 2>/dev/null || true
+}
+
+log "DBより先にwebが起動しても、DBの起動後にreadyへ戻ることを確認します"
+db_id="$("${compose[@]}" ps -q db)"
+[[ -n "$db_id" ]] || fail "db containerが起動していません"
+docker stop "$web_id" "$db_id" >/dev/null
+# docker startはComposeのdepends_onを通らないため、再起動時と同じくDBより先にwebを起動できる。
+docker start "$web_id" >/dev/null
+not_ready_ok=0
+for _ in $(seq 1 30); do
+  if [[ "$(health_status live)" == "200" && "$(health_status ready)" == "503" ]]; then
+    not_ready_ok=1
+    break
+  fi
+  sleep 2
+done
+[[ "$not_ready_ok" -eq 1 ]] || fail "DB停止中のwebがliveに200、readyに503を返しません"
+docker start "$db_id" >/dev/null
+ready_ok=0
+for _ in $(seq 1 60); do
+  if [[ "$(health_status ready)" == "200" ]]; then
+    ready_ok=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$ready_ok" -ne 1 ]]; then
+  "${compose[@]}" logs --since 3m db web >&2 || true
+  fail "DBの起動後もwebがreadyへ戻りません"
 fi
 
 log "起動したcontainerにhost port bindingがないことを確認します"
