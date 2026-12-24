@@ -454,6 +454,30 @@ OS のセキュリティ更新を手作業なしで入れ、更新で再起動�
 - 更新は毎日 03:00（JST）に取り込み、再起動が必要になった場合は 04:00 に自動で再起動します。再起動中の数分間はサイトに接続できません。
 - 再起動後は `docker.service` と `containerd.service` が自動で起動し、`compose.server.yml` の `restart: unless-stopped` により `migrate` 以外の全コンテナが戻ります。`migrate` は再起動時には実行されず、デプロイ時だけ実行されます。
 
+### 変更前の設定のバックアップ
+
+この章の設定を入れる前に、変更するファイル・timer の時刻・タイムゾーンを控えます。切り戻すときはこの控えに戻します。Ubuntu Server では `unattended-upgrades` と `20auto-upgrades` が最初から入っていることが多いため、切り戻しでファイルを消すだけでは元の状態に戻りません。バックアップは初回の設定前に一度だけ取ります（設定後に取ると、この章の設定が控えに入ります）。
+
+```bash
+backup_dir="/var/backups/dailygreen-auto-upgrades/$(date +%Y%m%d-%H%M%S)"
+sudo mkdir -p "$backup_dir"
+for path in \
+  /etc/apt/apt.conf.d/20auto-upgrades \
+  /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades \
+  /etc/systemd/system/apt-daily.timer.d \
+  /etc/systemd/system/apt-daily-upgrade.timer.d; do
+  if [ -e "$path" ]; then sudo cp -a --parents "$path" "$backup_dir"; fi
+done
+timedatectl show --property=Timezone --value | sudo tee "$backup_dir/timezone" > /dev/null
+dpkg-query -W -f='${db:Status-Status}\n' unattended-upgrades 2>/dev/null | sudo tee "$backup_dir/unattended-upgrades-status" > /dev/null
+systemctl show --property=TimersCalendar --property=RandomizedDelayUSec apt-daily.timer apt-daily-upgrade.timer \
+  | sed 's/ ; next_elapse=[^}]*//' | sudo tee "$backup_dir/timers.txt" > /dev/null
+sudo find "$backup_dir" -mindepth 1 | sort
+echo "$backup_dir"
+```
+
+最後に表示されたディレクトリ名は、切り戻しで使うので控えておきます。`find` の結果には、変更前から存在したファイルだけが `etc/...` として並びます。
+
 ### タイムゾーンの確認
 
 `Automatic-Reboot-Time` はサーバーのローカル時刻で解釈されます。`Time zone` が `Asia/Tokyo` でなければ変更します。
@@ -578,6 +602,67 @@ cd ~/dailygreen
 docker compose -f compose.server.yml --env-file web-app/.env ps -a
 curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/health/ready
 ```
+
+### 自動更新設定の切り戻し
+
+この章の自動更新・自動再起動の設定を外し、「変更前の設定のバックアップ」で控えた状態に戻します。`compose.server.yml` の restart ポリシーはリポジトリの変更なので、戻す場合はそのコミットを revert してデプロイします。
+
+まず、控えのディレクトリを指定し、更新が実行中でないことを確認します。2つとも `inactive` になるまで待ってから次へ進みます。
+
+```bash
+backup_dir=/var/backups/dailygreen-auto-upgrades/<バックアップ時に表示されたディレクトリ名>
+sudo find "$backup_dir" -mindepth 1 | sort
+systemctl is-active apt-daily.service apt-daily-upgrade.service
+```
+
+この章で置いたファイルを消し、変更前から存在したファイルを控えから戻します。変更前になかったファイルは消えたままになります。
+
+```bash
+sudo rm -f \
+  /etc/apt/apt.conf.d/20auto-upgrades \
+  /etc/apt/apt.conf.d/52dailygreen-unattended-upgrades \
+  /etc/systemd/system/apt-daily.timer.d/dailygreen.conf \
+  /etc/systemd/system/apt-daily-upgrade.timer.d/dailygreen.conf
+if [ -d "$backup_dir/etc" ]; then sudo cp -a "$backup_dir/etc/." /etc/; fi
+for dir in /etc/systemd/system/apt-daily.timer.d /etc/systemd/system/apt-daily-upgrade.timer.d; do
+  if [ -d "$dir" ]; then sudo rmdir --ignore-fail-on-non-empty "$dir"; fi
+done
+sudo systemctl daemon-reload
+sudo systemctl restart apt-daily.timer apt-daily-upgrade.timer
+```
+
+設定を外しても、すでに予約された再起動は残ります。予約があれば取り消します。`/var/run/reboot-required` がある場合は再起動が必要な更新が入っているので、都合のよい時間に手動で再起動します。
+
+```bash
+cat /run/systemd/shutdown/scheduled
+sudo shutdown -c
+test ! -e /run/systemd/shutdown/scheduled && echo "再起動の予約はありません"
+ls /var/run/reboot-required
+```
+
+タイムゾーンを変えていた場合は元に戻します。`unattended-upgrades` が変更前に入っていなかった場合（`unattended-upgrades-status` が `installed` でない場合）は、必要に応じて削除します。
+
+```bash
+cat "$backup_dir/timezone" "$backup_dir/unattended-upgrades-status"
+sudo timedatectl set-timezone "$(cat "$backup_dir/timezone")"
+sudo apt remove unattended-upgrades
+```
+
+切り戻せたことを確認します。
+
+```bash
+systemctl show --property=TimersCalendar --property=RandomizedDelayUSec apt-daily.timer apt-daily-upgrade.timer \
+  | sed 's/ ; next_elapse=[^}]*//' | diff "$backup_dir/timers.txt" - && echo "timer は変更前と同じです"
+systemctl cat apt-daily.timer apt-daily-upgrade.timer | grep -n dailygreen || echo "dailygreen の timer 設定は残っていません"
+apt-config dump | grep -E '^(APT::Periodic::(Update-Package-Lists|Unattended-Upgrade)|Unattended-Upgrade::Automatic-Reboot)'
+test ! -e /run/systemd/shutdown/scheduled && echo "再起動の予約はありません"
+timedatectl
+```
+
+- `diff` の結果が空で、timer の時刻が変更前と同じであること
+- `systemctl cat` に `dailygreen` の行が出ないこと
+- `apt-config dump` の値が変更前と同じで、`Automatic-Reboot "true"` が出ないこと（変更前に設定していた場合を除く）
+- 再起動の予約がなく、タイムゾーンが変更前と同じであること
 
 ## アプリの更新
 
