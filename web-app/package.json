@@ -62,5 +62,10 @@
 		"vite": "^8.4.0",
 		"vite-tsconfig-paths": "^6.1.1",
 		"vitest": "^4.1.11"
+	},
+	"pnpm": {
+		"overrides": {
+			"js-yaml": "4.3.3"
+		}
 	}
 }
