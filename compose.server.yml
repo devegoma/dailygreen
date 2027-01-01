@@ -3,6 +3,7 @@ services:
     extends:
       file: compose.yml
       service: db
+    restart: unless-stopped
 
   migrate:
     build:
@@ -32,6 +33,7 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    restart: unless-stopped
 
   notification-scheduler:
     extends:
@@ -46,6 +48,7 @@ services:
       service: reverse-proxy
     volumes:
       - ./nginx/conf.d/production.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
 
   cloudflared:
     image: cloudflare/cloudflared:latest
